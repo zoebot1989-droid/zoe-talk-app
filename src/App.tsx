@@ -3,6 +3,7 @@ import './App.css';
 import { defaultSettings } from './lib/types';
 import type { AppSettings, ChatMessage } from './lib/types';
 import { loadHistory, loadSettings, saveHistory, saveSettings } from './lib/storage';
+import { requestPushPermissionAndToken, subscribeForegroundPush } from './lib/push';
 
 declare global {
   interface Window {
@@ -23,11 +24,21 @@ function App() {
   const [micError, setMicError] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [sending, setSending] = useState(false);
+  const [pushStatus, setPushStatus] = useState('Push not enabled');
   const listRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<any>(null);
 
   useEffect(() => saveHistory(messages), [messages]);
   useEffect(() => saveSettings(settings), [settings]);
+
+  useEffect(() => {
+    const unsubPromise = subscribeForegroundPush((payload) => {
+      console.log('Foreground push payload', payload);
+    });
+    return () => {
+      unsubPromise.then((unsub) => unsub()).catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
@@ -38,16 +49,29 @@ function App() {
     []
   );
 
+  const authHeaders = () => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (settings.apiToken.trim()) {
+      headers.Authorization = `Bearer ${settings.apiToken.trim()}`;
+    }
+    return headers;
+  };
+
   const testHealth = async () => {
     try {
-      const r = await fetch(`${settings.serverUrl}/api/health`);
-      if (!r.ok) throw new Error('bad');
+      const r = await fetch(`${settings.serverUrl}/api/health`, { headers: authHeaders() });
+      if (r.status === 401) {
+        setHealthOk(false);
+        setStatus('Auth failed: invalid/missing API token');
+        return;
+      }
+      if (!r.ok) throw new Error(`bad:${r.status}`);
       const data = await r.json();
       setHealthOk(Boolean(data.ok));
       setStatus(data.ok ? 'Connected' : 'Bridge unavailable');
     } catch {
       setHealthOk(false);
-      setStatus('Bridge offline');
+      setStatus('Bridge offline or blocked by network/CORS');
     }
   };
 
@@ -55,14 +79,14 @@ function App() {
     testHealth();
     const t = setInterval(testHealth, 10000);
     return () => clearInterval(t);
-  }, [settings.serverUrl]);
+  }, [settings.serverUrl, settings.apiToken]);
 
   const speak = async (text: string) => {
     if (!settings.speakerEnabled || !settings.autoSpeak) return;
     try {
       const r = await fetch(`${settings.serverUrl}/api/tts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({ text }),
       });
       if (!r.ok) return;
@@ -85,22 +109,53 @@ function App() {
     try {
       const r = await fetch(`${settings.serverUrl}/api/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({
           text: trimmed,
           sessionId: settings.sessionId,
           hologram: settings.hologramEnabled,
         }),
       });
+      if (r.status === 401) throw new Error('auth');
       if (!r.ok) throw new Error('failed');
       const data = await r.json();
       const botMsg: ChatMessage = { id: uid(), role: 'zoe', text: data.reply || '(no reply)', ts: Date.now() };
       setMessages((m) => [...m, botMsg]);
       speak(botMsg.text);
-    } catch {
-      setMessages((m) => [...m, { id: uid(), role: 'zoe', text: '?? Bridge unreachable. Check settings/server.', ts: Date.now() }]);
+    } catch (err) {
+      const msg = err instanceof Error && err.message === 'auth'
+        ? '🔒 Unauthorized. Set API Token in Settings.'
+        : '⚠️ Bridge unreachable. Check settings/server/network.';
+      setMessages((m) => [...m, { id: uid(), role: 'zoe', text: msg, ts: Date.now() }]);
     } finally {
       setSending(false);
+    }
+  };
+
+  const enablePush = async () => {
+    try {
+      setPushStatus('Requesting notification permission...');
+      const fcmToken = await requestPushPermissionAndToken();
+
+      const registerResponse = await fetch(`${settings.serverUrl}/api/register-device`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ fcmToken }),
+      });
+
+      if (registerResponse.status === 401) {
+        setPushStatus('Auth failed while registering device token.');
+        return;
+      }
+      if (!registerResponse.ok) {
+        setPushStatus('Failed to register device token on bridge.');
+        return;
+      }
+
+      setSettings((s) => ({ ...s, pushToken: fcmToken }));
+      setPushStatus('Push enabled successfully.');
+    } catch (error) {
+      setPushStatus(error instanceof Error ? error.message : 'Failed to enable push');
     }
   };
 
@@ -173,7 +228,7 @@ function App() {
           onTouchStart={startListening}
           onTouchEnd={stopListening}
         >
-          ??
+          🎤
         </button>
         <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Type if needed..." />
         <button onClick={() => sendText(input)} disabled={sending}>Send</button>
@@ -181,9 +236,9 @@ function App() {
 
       <div className="mini">
         <button onClick={() => setSettings((s) => ({ ...s, autoSpeak: !s.autoSpeak }))}>
-          {settings.autoSpeak ? '?? Auto Speak ON' : '?? Auto Speak OFF'}
+          {settings.autoSpeak ? '🔊 Auto Speak ON' : '🔇 Auto Speak OFF'}
         </button>
-        <button onClick={() => setShowSettings((v) => !v)}>?? Settings</button>
+        <button onClick={() => setShowSettings((v) => !v)}>⚙️ Settings</button>
       </div>
 
       {showSettings && (
@@ -191,9 +246,13 @@ function App() {
           <h3>Settings</h3>
           <label>Bridge URL<input value={settings.serverUrl} onChange={(e) => setSettings({ ...settings, serverUrl: e.target.value })} /></label>
           <label>OpenClaw Session ID<input value={settings.sessionId} onChange={(e) => setSettings({ ...settings, sessionId: e.target.value })} /></label>
+          <label>API Token<input type="password" value={settings.apiToken} onChange={(e) => setSettings({ ...settings, apiToken: e.target.value })} /></label>
           <label>Playback Speed<input type="number" min="0.5" max="1.5" step="0.1" value={settings.playbackRate} onChange={(e) => setSettings({ ...settings, playbackRate: Number(e.target.value) || 1 })} /></label>
           <label><input type="checkbox" checked={settings.hologramEnabled} onChange={(e) => setSettings({ ...settings, hologramEnabled: e.target.checked })} /> Also send reply to hologram</label>
           <button onClick={testHealth}>Test connection</button>
+          <button onClick={enablePush}>Enable push notifications</button>
+          <small>{pushStatus}</small>
+          <small>Push token: {settings.pushToken ? `${settings.pushToken.slice(0, 16)}...${settings.pushToken.slice(-8)}` : 'not set'}</small>
           <button onClick={() => setSettings(defaultSettings)}>Reset defaults</button>
         </div>
       )}
@@ -202,4 +261,3 @@ function App() {
 }
 
 export default App;
-

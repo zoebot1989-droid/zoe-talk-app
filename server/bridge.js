@@ -10,11 +10,75 @@ const run = promisify(exec);
 const PORT = Number(process.env.BRIDGE_PORT || 8790);
 const ELEVEN_MODEL_ID = process.env.ELEVEN_MODEL_ID || 'eleven_multilingual_v2';
 const ELEVEN_VOICE_ID = process.env.ELEVEN_VOICE_ID || '21m00Tcm4TlvDq8ikWAM';
+const BRIDGE_API_TOKEN = process.env.BRIDGE_API_TOKEN || '';
+const ALLOW_PUBLIC_HEALTH = String(process.env.ALLOW_PUBLIC_HEALTH || '').toLowerCase() === 'true';
+const CHAT_RATE_LIMIT_PER_MIN = Number(process.env.CHAT_RATE_LIMIT_PER_MIN || 30);
+const deviceRegistry = new Set();
 
-app.use(cors());
+const parseOrigins = (raw) => {
+  if (!raw) return ['*'];
+  return raw
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+};
+
+const allowedOrigins = parseOrigins(process.env.CORS_ORIGIN);
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true);
+      if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return cb(null, true);
+      return cb(new Error('Not allowed by CORS'));
+    },
+  })
+);
 app.use(express.json({ limit: '1mb' }));
 
-const parseAssistantReply = (raw: string) => {
+const rateBuckets = new Map();
+const getClientIp = (req) => {
+  const xfwd = req.headers['x-forwarded-for'];
+  if (typeof xfwd === 'string' && xfwd.length) return xfwd.split(',')[0].trim();
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+};
+
+const applyChatRateLimit = (req, res, next) => {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const ip = getClientIp(req);
+  const bucket = rateBuckets.get(ip);
+
+  if (!bucket || now - bucket.windowStart >= windowMs) {
+    rateBuckets.set(ip, { windowStart: now, count: 1 });
+    return next();
+  }
+
+  if (bucket.count >= CHAT_RATE_LIMIT_PER_MIN) {
+    return res.status(429).json({ error: 'rate_limit_exceeded', message: 'Too many chat requests, retry in a minute.' });
+  }
+
+  bucket.count += 1;
+  return next();
+};
+
+const parseBearer = (req) => {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return '';
+  return authHeader.slice('Bearer '.length).trim();
+};
+
+const requireAuth = (req, res, next) => {
+  if (!BRIDGE_API_TOKEN) {
+    return res.status(500).json({ error: 'bridge_api_token_not_configured' });
+  }
+  const token = parseBearer(req);
+  if (!token || token !== BRIDGE_API_TOKEN) {
+    return res.status(401).json({ error: 'unauthorized', message: 'Missing or invalid bearer token.' });
+  }
+  return next();
+};
+
+const parseAssistantReply = (raw) => {
   try {
     const lines = raw.trim().split(/\r?\n/).filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -28,7 +92,19 @@ const parseAssistantReply = (raw: string) => {
   return raw.trim();
 };
 
-app.get('/api/health', async (_req, res) => {
+/**
+ * TODO: implement Firebase Admin SDK send logic.
+ *
+ * Planned production setup:
+ * 1) Create Firebase service account with Cloud Messaging permissions.
+ * 2) Set GOOGLE_APPLICATION_CREDENTIALS to the service-account JSON path.
+ * 3) Use firebase-admin messaging().sendEachForMulticast(...) with tokens from deviceRegistry.
+ */
+export async function sendPushToDevices(title, body) {
+  console.log(`sendPushToDevices stub -> title="${title}" body="${body}" registeredDevices=${deviceRegistry.size}`);
+}
+
+app.get('/api/health', ALLOW_PUBLIC_HEALTH ? (_req, _res, next) => next() : requireAuth, async (_req, res) => {
   try {
     await run('openclaw gateway status');
     res.json({ ok: true, mode: 'local-bridge' });
@@ -37,7 +113,7 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', requireAuth, applyChatRateLimit, async (req, res) => {
   const { text, sessionId, hologram } = req.body || {};
   if (!text || typeof text !== 'string') return res.status(400).json({ error: 'text required' });
   const cmd = sessionId
@@ -62,7 +138,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-app.post('/api/tts', async (req, res) => {
+app.post('/api/tts', requireAuth, async (req, res) => {
   const { text } = req.body || {};
   if (!text) return res.status(400).json({ error: 'text required' });
   if (!process.env.ELEVENLABS_API_KEY) return res.status(500).json({ error: 'ELEVENLABS_API_KEY missing' });
@@ -94,5 +170,13 @@ app.post('/api/tts', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => console.log(`Zoe Talk bridge listening on http://localhost:${PORT}`));
+app.post('/api/register-device', requireAuth, (req, res) => {
+  const { fcmToken } = req.body || {};
+  if (!fcmToken || typeof fcmToken !== 'string') {
+    return res.status(400).json({ error: 'fcmToken required' });
+  }
+  deviceRegistry.add(fcmToken);
+  return res.json({ ok: true, registeredDevices: deviceRegistry.size });
+});
 
+app.listen(PORT, () => console.log(`Zoe Talk bridge listening on http://localhost:${PORT}`));

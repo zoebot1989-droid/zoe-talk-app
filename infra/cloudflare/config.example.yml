@@ -1,0 +1,10 @@
+# cloudflared config example for Zoe Talk bridge
+# Copy to: %USERPROFILE%\.cloudflared\config.yml
+
+tunnel: zoe-talk-bridge
+credentials-file: C:\Users\<YOUR_USER>\.cloudflared\<TUNNEL_ID>.json
+
+ingress:
+  - hostname: zoe-talk.yourdomain.com
+    service: http://localhost:8790
+  - service: http_status:404
