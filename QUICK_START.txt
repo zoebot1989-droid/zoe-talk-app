@@ -1,0 +1,26 @@
+ZOE TALK QUICK START (Windows PowerShell)
+
+cd "C:\Users\zoebo\Desktop\John's Projects\zoe-talk-app"
+npm install
+
+# create .env with your ElevenLabs key:
+@"
+ELEVENLABS_API_KEY=PASTE_KEY_HERE
+ELEVEN_VOICE_ID=21m00Tcm4TlvDq8ikWAM
+ELEVEN_MODEL_ID=eleven_multilingual_v2
+BRIDGE_PORT=8790
+"@ | Set-Content .env
+
+# terminal 1
+npm run bridge
+
+# terminal 2
+npm run dev
+
+# Android build flow
+npm run build
+npm run android:sync
+npm run android:open
+
+# in Android Studio:
+# Build > Build Bundle(s) / APK(s) > Build APK(s)
